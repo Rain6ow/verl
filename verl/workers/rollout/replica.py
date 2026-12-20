@@ -24,7 +24,6 @@ from omegaconf import DictConfig
 from pydantic import BaseModel
 from ray.actor import ActorHandle
 from ray.util.placement_group import remove_placement_group
-from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from verl.plugin.platform import get_platform
 from verl.single_controller.ray import (
@@ -34,7 +33,7 @@ from verl.single_controller.ray import (
     ResourcePoolManager,
     SubRayResourcePool,
 )
-from verl.single_controller.ray.base import get_master_addr_port, sort_placement_group_by_node_ip
+from verl.single_controller.ray.base import sort_placement_group_by_node_ip, start_master_store
 from verl.utils.distributed.device import get_device_name
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import HFModelConfig, RolloutConfig
@@ -281,22 +280,25 @@ class RolloutReplica(ABC):
             pg, bundle_index = pool.pgs[first // pool.store[0]], first % pool.store[0]
         else:
             pg, bundle_index = pool.pgs[0], 0
-        master_addr, master_port = await get_master_addr_port.options(
-            scheduling_strategy=PlacementGroupSchedulingStrategy(
-                placement_group=pg, placement_group_bundle_index=bundle_index
-            )
-        ).remote()
+        worker_cls = self.get_ray_class_with_init_args()
+        master_store = start_master_store(pg, bundle_index)
+        try:
+            master_addr, master_port = await master_store.endpoint.remote()
+        except BaseException:
+            ray.kill(master_store)
+            raise
         # These workers share each bundle's device with the rollout engine's own workers. Where a
         # device cannot be shared between processes (TPU), they must not claim it.
         worker_group = RayWorkerGroup(
             resource_pool=self.resource_pool,
-            ray_cls_with_init=self.get_ray_class_with_init_args(),
+            ray_cls_with_init=worker_cls,
             bin_pack=False,
             name_prefix=name_prefix,
             use_gpu=get_platform().supports_colocated_worker_groups(),
             device_name=get_device_name(),
             master_addr=master_addr,
             master_port=master_port,
+            _master_store=master_store,
         )
         self.workers = worker_group.workers
 

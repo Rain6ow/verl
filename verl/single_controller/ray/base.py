@@ -14,7 +14,6 @@
 import inspect
 import logging
 import os
-import socket
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -29,6 +28,7 @@ from verl.plugin.platform import get_platform
 from verl.single_controller.base import ClassWithInitArgs, ResourcePool, Worker, WorkerGroup
 from verl.single_controller.base.decorator import MAGIC_ATTR, Dispatch
 from verl.utils.distributed.device import get_device_name
+from verl.utils.distributed.distributed import create_tcp_store
 from verl.utils.misc.py_functional import temp_env_var
 
 __all__ = ["Worker"]
@@ -82,27 +82,45 @@ def sort_placement_group_by_node_ip(pgs: list[PlacementGroup]) -> list[Placement
     return sorted(pgs, key=lambda pg: pg_ip[pg.id])
 
 
-@ray.remote
-def get_master_addr_port(master_port_range: Optional[list[int]] = None) -> tuple[str, str]:
-    addr = ray.util.get_node_ip_address().strip("[]")
-
+def _bind_master_store(addr: str, master_port_range: Optional[list[int]] = None):
+    """Bind the actual server, letting the OS choose a port unless a range was requested."""
     if master_port_range is None:
-        with socket.socket() as s:
-            s.bind(("", 0))
-            port = s.getsockname()[1]
+        ports = (0,)
     else:
-        port = master_port_range[0]
-        while port < master_port_range[1]:
-            try:
-                with socket.socket() as s:
-                    s.bind(("", port))
-                    break
-            except OSError:
-                port += 1  # Increment port number if already in use
-                logger.info("Port %d is already in use, trying port %d", port - 1, port)
-        else:
-            raise RuntimeError(f"Could not find a free port in range {master_port_range}")
-    return addr, str(port)
+        start, stop = master_port_range
+        ports = range(start, stop)
+    for port in ports:
+        try:
+            return create_tcp_store(addr, port, is_master=True, world_size=None, wait_for_workers=False)
+        except RuntimeError as exc:
+            if master_port_range is None or "EADDRINUSE" not in str(exc):
+                raise
+    raise RuntimeError(f"Could not find a free port in range {master_port_range}")
+
+
+@ray.remote(num_cpus=0)
+class _MasterStore:
+    """Own one listening TCPStore on the first worker's node."""
+
+    def __init__(self, master_port_range=None):
+        self.addr = ray.util.get_node_ip_address().strip("[]")
+        self.store = _bind_master_store(self.addr, master_port_range)
+
+    def endpoint(self) -> tuple[str, str]:
+        """Publish the port only after TCPStore has bound it."""
+        return self.addr, str(self.store.port)
+
+
+def start_master_store(pg, bundle_index=0, master_port_range=None, *, detached=False):
+    """Start the same store for synchronous groups and asynchronous rollout replicas."""
+    return _MasterStore.options(
+        # Detached workers outlive the driver. Their placement group owns the
+        # detached listener until that group is explicitly removed.
+        lifetime="detached" if detached else "non_detached",
+        scheduling_strategy=PlacementGroupSchedulingStrategy(
+            placement_group=pg, placement_group_bundle_index=bundle_index
+        ),
+    ).remote(master_port_range)
 
 
 class RayResourcePool(ResourcePool):
@@ -469,6 +487,7 @@ class RayWorkerGroup(WorkerGroup):
         master_addr = kwargs.pop("master_addr", None)
         master_port = kwargs.pop("master_port", None)
         self.use_gpu = kwargs.pop("use_gpu", resource_pool.use_gpu if resource_pool is not None else True)
+        self._master_store = kwargs.pop("_master_store", None)
         self._ray_master_port_range = kwargs.pop("master_port_range", None)
         super().__init__(resource_pool=resource_pool, **kwargs)
         # WorkerGroup.__init__ sets both to None, so they are assigned after it.
@@ -493,27 +512,37 @@ class RayWorkerGroup(WorkerGroup):
             assert self._is_init_with_detached_workers
             self._worker_names = worker_names
 
-        if self._is_init_with_detached_workers:
-            self._init_with_detached_workers(worker_names=worker_names, worker_handles=worker_handles)
-        elif isinstance(resource_pool, SubRayResourcePool):
-            self._init_with_subresource_pool(
-                resource_pool=resource_pool,
-                ray_cls_with_init=ray_cls_with_init,
-                bin_pack=bin_pack,
-                detached=detached,
-                worker_env=self.customized_worker_env,
-            )
-        else:
-            self._init_with_resource_pool(
-                resource_pool=resource_pool,
-                ray_cls_with_init=ray_cls_with_init,
-                bin_pack=bin_pack,
-                detached=detached,
-                worker_env=self.customized_worker_env,
-            )
+        try:
+            if self._is_init_with_detached_workers:
+                self._init_with_detached_workers(worker_names=worker_names, worker_handles=worker_handles)
+            else:
+                init_pool = (
+                    self._init_with_subresource_pool
+                    if isinstance(resource_pool, SubRayResourcePool)
+                    else self._init_with_resource_pool
+                )
+                init_pool(
+                    resource_pool=resource_pool,
+                    ray_cls_with_init=ray_cls_with_init,
+                    bin_pack=bin_pack,
+                    detached=detached,
+                    worker_env=self.customized_worker_env,
+                )
 
-        if ray_cls_with_init is not None:
-            self._bind_worker_method(self.ray_cls_with_init.cls, func_generator)
+            if ray_cls_with_init is not None:
+                self._bind_worker_method(self.ray_cls_with_init.cls, func_generator)
+            if self._master_store is not None:
+                # The pending RPC pins the owner during construction, even if the caller
+                # keeps only the worker handles. Rank zero retains it for subsequent use.
+                self._workers[0]._retain_master_store.remote(self._master_store)
+        except BaseException:
+            if self._master_store is not None:
+                ray.kill(self._master_store)
+                for worker in self._workers:
+                    ray.kill(worker)
+            raise
+        finally:
+            self._master_store = None
 
         self.wg_dict = None
         self.method_names = []
@@ -539,15 +568,12 @@ class RayWorkerGroup(WorkerGroup):
         self._workers = workers
         self._world_size = len(workers)
 
-    def _get_master_addr_port(self, pg, bundle_index=0, master_port_range=None):
+    def _get_master_addr_port(self, pg, bundle_index=0, detached=False):
         """Get master addr and port for this worker group"""
         if self._master_addr is None and self._master_port is None:
+            self._master_store = start_master_store(pg, bundle_index, self._ray_master_port_range, detached=detached)
             self._master_addr, self._master_port = ray.get(
-                get_master_addr_port.options(
-                    scheduling_strategy=PlacementGroupSchedulingStrategy(
-                        placement_group=pg, placement_group_bundle_index=bundle_index
-                    ),
-                ).remote(master_port_range=master_port_range)
+                self._master_store.endpoint.remote(), timeout=self._ray_wait_register_center_timeout
             )
         elif self._master_addr is not None and self._master_port is not None:
             logger.debug(f"{self._master_addr=} {self._master_port=}")
@@ -587,7 +613,7 @@ class RayWorkerGroup(WorkerGroup):
         for pg_idx, pg in enumerate(sort_placement_group_by_node_ip(pgs)):
             assert local_world_size <= pg.bundle_count, f"when generating for {self.name_prefix}, for the "
             if pg_idx == 0:
-                self._get_master_addr_port(pg, bundle_index=0, master_port_range=self._ray_master_port_range)
+                self._get_master_addr_port(pg, bundle_index=0, detached=detached)
 
             for local_rank in range(local_world_size):
                 rank += 1
@@ -622,7 +648,7 @@ class RayWorkerGroup(WorkerGroup):
         self._get_master_addr_port(
             pgs[resource_pool.start_bundle_index // local_world_size],
             bundle_index=resource_pool.start_bundle_index % local_world_size,
-            master_port_range=self._ray_master_port_range,
+            detached=detached,
         )
         for curr_rank in range(resource_pool.start_bundle_index, resource_pool.start_bundle_index + world_size):
             pg_idx = curr_rank // local_world_size
@@ -658,7 +684,8 @@ class RayWorkerGroup(WorkerGroup):
             "WG_BACKEND": "ray",
             "RAY_LOCAL_WORLD_SIZE": str(local_world_size),
             "MASTER_ADDR": self._master_addr,
-            "MASTER_PORT": self._master_port,
+            "MASTER_PORT": str(self._master_port),
+            "VERL_RAY_MASTER_STORE": "1" if self._master_store is not None else "",
         }
         # TPU workers need slice and mesh environment derived from the placement groups, which
         # Ray does not supply. Kept as an explicit TPU branch rather than a PlatformBase hook,

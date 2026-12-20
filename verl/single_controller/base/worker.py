@@ -189,6 +189,13 @@ class Worker(WorkerHelper):
         # it is executed remotely
         import os
 
+        # Inspect the effective worker environment, which can differ from the
+        # driver's. PyTorch env:// must connect as a client even on rank zero.
+        # A separate tcp:// or file:// rendezvous retains its own semantics.
+        managed_store = os.environ.pop("VERL_RAY_MASTER_STORE", None)
+        if managed_store and os.getenv("DIST_INIT_METHOD", "env://").startswith("env://"):
+            os.environ["TORCHELASTIC_USE_AGENT_STORE"] = "True"
+
         self._setup_env_cuda_visible_devices()
 
         world_size = int(os.environ["WORLD_SIZE"])
@@ -294,6 +301,10 @@ class Worker(WorkerHelper):
         os.environ["REDIS_STORE_SERVER_HOST"] = (
             str(self._master_addr).replace("[", "").replace("]", "") if self._master_addr else ""
         )
+
+    def _retain_master_store(self, owner):
+        """Keep the group rendezvous alive for the lifetime of rank zero."""
+        self._master_store = owner
 
     def get_master_addr_port(self):
         """Get the master address and port for distributed communication."""

@@ -616,11 +616,8 @@ def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch):
         future.set_result(("master", 29500))
         return future
 
-    monkeypatch.setattr(
-        replica_module,
-        "get_master_addr_port",
-        SimpleNamespace(options=lambda **options: SimpleNamespace(remote=resolved)),
-    )
+    owner = SimpleNamespace(endpoint=SimpleNamespace(remote=resolved))
+    monkeypatch.setattr(replica_module, "start_master_store", lambda pg, bundle: owner)
     monkeypatch.setattr(
         replica_module,
         "get_platform",
@@ -639,12 +636,21 @@ def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch):
     asyncio.run(replica.prepare_standalone(resource_pool=None))
     assert replica._owns_standalone_resource_pool is True
     assert replica.resource_pool.pgs == ["created-pg"]
+    assert worker_group_kwargs[0]["_master_store"] is owner
     assert (worker_group_kwargs[0]["master_addr"], worker_group_kwargs[0]["master_port"]) == ("master", 29500)
 
     supplied_pool = SimpleNamespace(pgs=["caller-pg"])
     asyncio.run(replica.prepare_standalone(resource_pool=supplied_pool))
     assert replica._owns_standalone_resource_pool is False
     assert replica.resource_pool is supplied_pool
+
+    killed = []
+    monkeypatch.setattr(ray, "kill", killed.append)
+    owner.endpoint.remote = AsyncMock(side_effect=asyncio.CancelledError)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(replica.prepare_standalone(resource_pool=supplied_pool))
+    assert killed == [owner]
+    assert len(worker_group_kwargs) == 2
 
 
 @pytest.mark.parametrize("field", ["name", "disaggregation.enabled"])
